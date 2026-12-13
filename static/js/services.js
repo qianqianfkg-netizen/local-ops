@@ -25,6 +25,40 @@ function findSvc(key) {
   return ((state.data && state.data.services) || [])
     .find(s => serviceKey(s) === key);
 }
+
+/* ---------------- 站点 logo 按需抓取 ----------------
+   服务监控里的每个监听端口都可能是一个网站。图标由后端按端口抓取并缓存
+   到 icons/svc-<port>.<ext>，这里只在「没有缓存」时请求一次，失败按延迟
+   重试有限次，避免对每个端口每 2 秒轮询都发一次网络请求。 */
+const SERVICE_ICON_RETRY_DELAYS = [4000, 15000, 60000];
+const serviceIconAttempts = new Map();   // instanceKey → {attempts, nextAt, inFlight}
+
+function maybeFetchServiceIcon(svc) {
+  /* 只给「我的服务」抓取：后台应用（GUI/系统守护进程）通常不提供网页，
+     逐个端口发 HTTP 请求只会打扰它们。总控台自身端口也不抓。 */
+  if (!svc || svc.favicon || !svc.port || svc.group !== 'mine') return;
+  if (state.data && svc.port === state.data.consolePort) return;
+  const key = svc.instanceKey || svc.key;
+  let attempt = serviceIconAttempts.get(key);
+  if (!attempt) {
+    attempt = { attempts: 0, nextAt: 0, inFlight: false };
+    serviceIconAttempts.set(key, attempt);
+  }
+  if (attempt.inFlight || attempt.attempts >= SERVICE_ICON_RETRY_DELAYS.length
+      || Date.now() < attempt.nextAt) return;
+  attempt.inFlight = true;
+  attempt.attempts += 1;
+  post('/api/services/icon', { port: svc.port })
+    .then(result => {
+      if (result && result.ok) window.__poll();
+      else attempt.nextAt = Date.now() + SERVICE_ICON_RETRY_DELAYS[attempt.attempts - 1];
+    })
+    .catch(() => {
+      attempt.nextAt = Date.now() + SERVICE_ICON_RETRY_DELAYS[attempt.attempts - 1];
+    })
+    .finally(() => { attempt.inFlight = false; });
+}
+
 function findWatch(key) { return ((state.data && state.data.watched) || []).find(w => String(w.pid) === key); }
 
 /* ---------------- 本页会话内的新端口发现 ----------------
@@ -197,13 +231,21 @@ function createServiceRow(kind) {
   const cTitle = el('span', 'c-title');
   cTitle.setAttribute('role', 'cell');
   const tMain = el('span', 't-main');
+  /* 站点 logo：按端口自动抓取的 favicon，缺省时整块隐藏，不影响标题对齐 */
+  const logo = el('span', 'c-logo');
+  logo.setAttribute('aria-hidden', 'true');
+  logo.hidden = true;
+  const logoImg = new Image();
+  logoImg.alt = '';
+  logoImg.addEventListener('error', () => { logo.hidden = true; });
+  logo.append(logoImg);
   const mark = el('span', 'app-mark');
   mark.title = '来自启动台';
   mark.setAttribute('aria-hidden', 'true');
   mark.hidden = true;
   mark.appendChild(icon('link-2', 12));
   const name = el('span', 't-name');
-  tMain.append(mark, name);
+  tMain.append(logo, mark, name);
   const sub = el('span', 't-sub');
   const subIcon = el('span', 'origin-ic');
   subIcon.setAttribute('aria-hidden', 'true');
@@ -241,7 +283,7 @@ function createServiceRow(kind) {
   cmdRow.append(cmdCode);
 
   row.append(cDot, cTitle, cPid, cPortCell, cCwd, load.wrap, cUp, cStatus, cAct, cmdRow);
-  row._r = { name, mark, subText, subIcon, pid: cPid, port: cPort, cwd: cCwd,
+  row._r = { name, mark, logo, logoImg, subText, subIcon, pid: cPid, port: cPort, cwd: cCwd,
     ldCpu: load.cpu, ldMem: load.mem, ldCpuFill: load.cpuFill, up: cUp, cmdCode };
 
   const key = () => row.dataset.key;
@@ -317,6 +359,16 @@ function updateServiceRow(row, svc) {
   setText(r.name, title);
   r.name.title = title;
   r.mark.hidden = !svc.appId;
+  /* 站点 logo：有缓存就显示；没有则按需抓取一次（每端口每会话至多几次） */
+  if (svc.favicon) {
+    if (r.logoImg.getAttribute('src') !== svc.favicon) {
+      r.logoImg.src = svc.favicon;
+    }
+    r.logo.hidden = false;
+  } else {
+    r.logo.hidden = true;
+  }
+  maybeFetchServiceIcon(svc);
   setText(r.subText, svc.name || '');
   /* 来源徽标：哪个应用/AI 助手启动了这个进程（尽力判断） */
   const origin = svc.origin && svc.origin.label ? svc.origin : null;

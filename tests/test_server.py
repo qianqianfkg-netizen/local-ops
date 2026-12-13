@@ -1084,7 +1084,7 @@ class IconTests(unittest.TestCase):
         self.assertFalse(server.is_loopback_service_url(
             "http://127.0.0.1:4187@example.com/icon.png", 4187))
 
-    def test_external_favicon_links_and_svg_payloads_are_rejected(self):
+    def test_external_favicon_links_are_rejected(self):
         png = b"\x89PNG\r\n\x1a\n" + b"payload"
         html = (b'<link rel="icon" href="https://example.com/track.svg">'
                 b'<link rel="icon" href="/safe.png">')
@@ -1103,9 +1103,120 @@ class IconTests(unittest.TestCase):
 
         self.assertEqual((data, ext), (png, "png"))
         self.assertNotIn(("https://example.com/track.svg", 4187), calls)
+
+    def test_svg_icons_are_rasterized_before_they_are_served(self):
+        """SVG 只作为光栅化来源，落盘与下发的永远是位图。"""
+        svg = (b'<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"'
+               b' viewBox="0 0 8 8"><rect width="8" height="8"/></svg>')
+        png = b"\x89PNG\r\n\x1a\n" + b"payload"
+        html = b'<link rel="icon" href="/icon.svg" type="image/svg+xml">'
+
+        def fake_get(url, port, timeout=3, limit=262144):
+            if url.endswith("/"):
+                return html, "text/html"
+            if url.endswith("/icon.svg"):
+                return svg, "image/svg+xml"
+            return None, None
+
+        self.assertEqual(server.sniff_icon_bytes(svg, "image/svg+xml"), "svg")
+        with mock.patch.object(server, "http_get", side_effect=fake_get), \
+                mock.patch.object(server, "rasterize_svg_icon",
+                                  return_value=png) as raster:
+            data, ext = server.fetch_favicon(4187)
+
+        self.assertEqual((data, ext), (png, "png"))
+        raster.assert_called_once_with(svg)
+
+    def test_html_and_scripted_svg_are_never_treated_as_icons(self):
+        self.assertIsNone(server.sniff_icon_bytes(b"<!DOCTYPE html><html>"))
         self.assertIsNone(server.sniff_icon_bytes(
-            b'<svg xmlns="http://www.w3.org/2000/svg"></svg>',
-            "image/svg+xml"))
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<script>alert(1)</script></svg>'))
+        self.assertIsNone(server.rasterize_svg_icon(
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<script>alert(1)</script></svg>'))
+        self.assertIsNone(server.rasterize_svg_icon(b"<!DOCTYPE html>"))
+
+
+class ServiceIconTests(unittest.TestCase):
+    """服务监控按端口缓存站点 logo，不写入启动台配置。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.icons = self.tmp.name
+        patcher = mock.patch.object(server, "ICONS_DIR", self.icons)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+        server._service_icon_memo.clear()
+        self.addCleanup(server._service_icon_memo.clear)
+
+    def test_service_icon_is_cached_per_port_and_reused(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"payload"
+        with mock.patch.object(server, "fetch_favicon",
+                               return_value=(png, "png")) as fetch:
+            url, error = server.cache_service_icon(5188, "127.0.0.1", 4242)
+            again, _ = server.cache_service_icon(5188, "127.0.0.1", 4242)
+
+        self.assertIsNone(error)
+        self.assertEqual(url, "/icons/svc-5188.png")
+        self.assertEqual(again, url)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.icons, "svc-5188.png")))
+        self.assertEqual(server.service_icon_index(), {5188: url})
+
+    def test_missing_icon_is_remembered_for_the_same_process(self):
+        with mock.patch.object(server, "fetch_favicon",
+                               return_value=(None, None)) as fetch:
+            first = server.cache_service_icon(5189, "127.0.0.1", 4242)
+            second = server.cache_service_icon(5189, "127.0.0.1", 4242)
+            server.cache_service_icon(5189, "127.0.0.1", 5353)
+
+        self.assertEqual(first[0], None)
+        self.assertEqual(second[0], None)
+        self.assertEqual(second[1], "未找到站点图标")
+        # 同一进程只抓一次；进程换了（PID 变化）允许重新抓。
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_service_icon_index_ignores_foreign_and_unsafe_names(self):
+        for name in ("svc-3000.png", "svc-abc.png", "svc-3001.svg",
+                     "svc-3002.exe", "7f07fe90.png", "svc-3003.png.bak"):
+            with open(os.path.join(self.icons, name), "wb") as f:
+                f.write(b"x")
+        self.assertEqual(server.service_icon_index(), {3000: "/icons/svc-3000.png"})
+        self.assertIsNone(server.service_icon_url(3001))
+        self.assertIsNone(server.service_icon_url("3000"))
+
+    def test_service_rows_carry_the_cached_logo_and_card_icon_first(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"payload"
+        with open(os.path.join(self.icons, "svc-5188.png"), "wb") as f:
+            f.write(png)
+        app = {**server.Config.APP_DEFAULT, "id": "cafe0001", "name": "博客",
+               "command": "npm run dev", "cwd": "/tmp/blog", "port": 5187,
+               "icon": "/icons/cafe0001.png"}
+        listener = {
+            90001: {"uid": server.SELF_UID, "comm": "/usr/local/bin/node",
+                    "args": "node server.js", "cpu": 0.1, "mem": 0.2,
+                    "etime": 30},
+        }
+        listeners = {(90001, 5187): {"127.0.0.1"}, (90002, 5188): {"127.0.0.1"}}
+        procs = {**listener, 90002: {"uid": server.SELF_UID,
+                                     "comm": "/usr/bin/python3",
+                                     "args": "python3 app.py", "cpu": 0.0,
+                                     "mem": 0.1, "etime": 5}}
+        with mock.patch.object(server, "scan_listeners", return_value=listeners), \
+                mock.patch.object(server, "ps_snapshot", return_value=procs), \
+                mock.patch.object(server, "lsof_cwds", return_value={}), \
+                mock.patch.object(server, "managed_process_index",
+                                  return_value=({"cafe0001": [90001]}, {}, {})), \
+                mock.patch.object(server, "origin_snapshot", return_value={}):
+            rows = server.build_services({"apps": [app]})[0]
+
+        by_port = {row["port"]: row for row in rows}
+        # 卡片自带图标优先，避免同一站点抓两份
+        self.assertEqual(by_port[5187]["favicon"], "/icons/cafe0001.png")
+        # 未加入启动台的服务也能拿到按端口缓存的 logo
+        self.assertEqual(by_port[5188]["favicon"], "/icons/svc-5188.png")
 
 
 class ConsoleRestartTests(unittest.TestCase):

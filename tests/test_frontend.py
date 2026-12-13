@@ -297,6 +297,21 @@ class FrontendAccessibilityContractTests(unittest.TestCase):
         self.assertIn("pointercancel', onCancel", source)
         self.assertNotIn("pointercancel', onUp", source)
 
+    def test_service_rows_show_auto_fetched_site_logos(self):
+        """服务监控的每一行都要能显示站点 logo，且只对 mine 组按需抓取。"""
+        services = (ROOT / "static/js/services.js").read_text(encoding="utf-8")
+        css = (ROOT / "static/themes/ops.css").read_text(encoding="utf-8")
+
+        self.assertIn("const logo = el('span', 'c-logo')", services)
+        self.assertIn("tMain.append(logo, mark, name)", services)
+        self.assertIn("if (svc.favicon) {", services)
+        self.assertIn("maybeFetchServiceIcon(svc)", services)
+        self.assertIn("post('/api/services/icon', { port: svc.port })", services)
+        self.assertIn("svc.group !== 'mine'", services)
+        self.assertIn("svc.port === state.data.consolePort", services)
+        self.assertIn(".c-logo", css)
+        self.assertIn(".c-logo img", css)
+
     def test_optional_appearance_section_and_unified_brand_assets_exist(self):
         html = (ROOT / "static/index.html").read_text(encoding="utf-8")
         overlays = (ROOT / "static/js/overlays.js").read_text(encoding="utf-8")

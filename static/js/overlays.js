@@ -9,6 +9,7 @@ import { $, el, setText, setChildren, icon, escapeHtml,
 /* ---------------- DOM 引用 ---------------- */
 const appModalMask = $('#appModalMask'), appModal = $('#appModal'), appModalTitle = $('#appModalTitle');
 const fName = $('#fName'), fCmd = $('#fCmd'), fCwd = $('#fCwd'), fPort = $('#fPort');
+const fAutoOpen = $('#fAutoOpen'), autoOpenRow = $('#autoOpenRow');
 const kindRow = $('#kindRow'), portField = $('#portField'), fCmdLabel = $('#fCmdLabel');
 const btnPickScript = $('#btnPickScript'), btnPickCwd = $('#btnPickCwd');
 const btnDetectProject = $('#btnDetectProject');
@@ -207,7 +208,8 @@ function modalLifecycleChanged() {
   return fCmd.value.trim() !== (editingAppOriginal.command || '') ||
     (fCwd.value.trim() || null) !== (editingAppOriginal.cwd || null) ||
     currentPort !== (editingAppOriginal.port == null ? null : editingAppOriginal.port) ||
-    modalKind !== (editingAppOriginal.kind || 'service');
+    modalKind !== (editingAppOriginal.kind || 'service') ||
+    fAutoOpen.checked !== !!editingAppOriginal.openOnStart;
 }
 
 function refreshEditSaveMode() {
@@ -243,6 +245,7 @@ function setModalKind(kind) {
   });
   portField.hidden = modalKind === 'task';
   fPort.disabled = modalKind === 'task';
+  autoOpenRow.hidden = modalKind === 'task';
   setText(fCmdLabel, modalKind === 'task' ? '执行命令' : '启动命令');
   fName.placeholder = modalKind === 'task' ? '如：每日备份' : '如：本地博客';
   fCmd.placeholder = modalKind === 'task'
@@ -270,6 +273,7 @@ export function openAppModal(app, presetKind, focusAction = '') {
     command: app.command || '', cwd: app.cwd || null,
     port: app.port == null ? null : app.port,
     kind: app.kind || 'service', running: !!app.running,
+    openOnStart: !!app.openOnStart,
   } : null;
   resetDetection();
   clearPendingIcon();
@@ -279,6 +283,7 @@ export function openAppModal(app, presetKind, focusAction = '') {
   fCmd.value = (app && app.command) || '';
   fCwd.value = (app && app.cwd) || '';
   fPort.value = app && app.port != null ? app.port : '';
+  fAutoOpen.checked = !!(app && app.openOnStart);
   [fName, fCmd, fCwd, fPort].forEach(clearFieldError);
   setModalKind(presetKind || (app && app.kind) || 'service');
   appearanceDetails.open = !!(app && (app.icon || app.glyph));
@@ -462,6 +467,7 @@ function rememberSavedApp(app, id, body) {
     port: body.port,
     kind: body.kind,
     running: !!app.running,
+    openOnStart: !!body.openOnStart,
   };
   setModalKind(body.kind);
 }
@@ -481,6 +487,7 @@ async function saveApp() {
     port,
     glyph: selectedGlyph || null,
     kind: modalKind,
+    openOnStart: modalKind === 'service' && !!fAutoOpen.checked,
   };
   const wasCreating = !editingAppId;
   const attachRequest = wasCreating && pendingAttach && modalKind === 'service'

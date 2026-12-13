@@ -3,7 +3,7 @@ set -u
 umask 077
 
 PROJECT_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
-export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin"
 
 show_error() {
   /usr/bin/osascript -e 'on run argv' \
@@ -19,14 +19,36 @@ cd "$PROJECT_DIR" || {
   show_error "无法进入总控台所在目录。"
   exit 1
 }
-PYTHON_BIN="$(command -v python3)"
+# 按「明确版本名 → 常见安装位置 → python3」顺序挑第一个 3.12+ 解释器。
+find_python_312() {
+  local candidate
+  for candidate in \
+    "$(command -v python3.13 2>/dev/null)" \
+    "$(command -v python3.12 2>/dev/null)" \
+    "$HOME/.local/bin/python3.13" \
+    "$HOME/.local/bin/python3.12" \
+    "/opt/homebrew/bin/python3.13" \
+    "/opt/homebrew/bin/python3.12" \
+    "/usr/local/bin/python3.13" \
+    "/usr/local/bin/python3.12" \
+    "$(command -v python3 2>/dev/null)"; do
+    [ -n "$candidate" ] && [ -x "$candidate" ] || continue
+    if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' 2>/dev/null; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+PYTHON_BIN="$(find_python_312)"
 if [ -z "$PYTHON_BIN" ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    show_error "Python 版本过低。总控台需要 Python 3.12 或更高版本（当前 python3 是 $(python3 -V 2>&1)）。可执行 brew install python@3.12 后重试。"
+    exit 126
+  fi
   show_error "未找到 Python 3。请安装 Python 3.12 或更高版本后重试。"
   exit 127
-fi
-if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
-  show_error "Python 版本过低。总控台需要 Python 3.12 或更高版本。"
-  exit 126
 fi
 
 exec "$PYTHON_BIN" "$PROJECT_DIR/server.py" --launcher

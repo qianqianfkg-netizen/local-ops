@@ -11,6 +11,7 @@ import glob
 import fcntl
 import functools
 import errno
+import itertools
 import json
 import logging
 import os
@@ -387,8 +388,8 @@ class Config:
                "watchedKeywords": [], "uiTheme": DEFAULT_UI_THEME}
     APP_DEFAULT = {"id": None, "name": "", "command": "", "cwd": None,
                    "port": None, "emoji": None, "glyph": None, "icon": None,
-                   "favicon": None, "kind": "service", "lastPid": None,
-                   "lastPgid": None, "runToken": None,
+                   "favicon": None, "kind": "service", "openOnStart": False,
+                   "lastPid": None, "lastPgid": None, "runToken": None,
                    "attached": False, "lastExit": None, "createdAt": 0}
 
     def __init__(self, path):
@@ -949,6 +950,8 @@ def build_services(cfg, groups=None):
     # 校验通过（或严格命中旧版身份）的进程才关联启动台卡片。
     app_by_pid = listener_app_owners(
         cfg.get("apps") or [], listeners, snap, cwds, groups)
+    # 端口图标缓存：一次目录扫描，让每个服务行带上自己的站点 logo。
+    icon_index = service_icon_index()
 
     services = []
     for pid, port in sorted(listeners, key=lambda x: (x[1], x[0])):
@@ -977,6 +980,10 @@ def build_services(cfg, groups=None):
             "promoted": key in promoted,
             "appId": app["id"] if app else None,
             "appName": app["name"] if app else None,
+            # 站点 logo：启动台卡片已有的图标优先（同一站点不重复抓），
+            # 其余按端口缓存；都没有时为 null，前端按需触发一次抓取。
+            "favicon": ((app.get("icon") or app.get("favicon")) if app else None)
+                       or icon_index.get(port),
             # 来源溯源（尽力判断）：哪个应用/AI 助手启动了这个进程
             "origin": attribute_origin(pid, origin_table),
         })
@@ -1237,6 +1244,7 @@ def build_apps(cfg, listeners, groups=None):
             "uptimeSec": ((snap.get(pid) or listener_snap.get(pid) or {}).get("etime")
                           if pid else None),
             "kind": app.get("kind") or "service",
+            "openOnStart": bool(app.get("openOnStart")),
             "attached": bool(app.get("attached")),
             "lastExit": public_last_exit(app),
             "health": health,
@@ -1843,9 +1851,12 @@ def inspect_app_health(app):
 # ---------------------------------------------------------------- 项目启动识别
 
 def _read_project_text(root, name):
-    """只读取项目根目录下的小型文本配置；不存在、过大或不可读均返回 None。"""
+    """只读取项目内指定的小型文本配置，不跟随越界链接。"""
     path = os.path.join(root, name)
     try:
+        base = os.path.realpath(root)
+        if os.path.commonpath((base, os.path.realpath(path))) != base:
+            return None
         if not os.path.isfile(path) or os.path.getsize(path) > MAX_DETECT_FILE_BYTES:
             return None
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1892,6 +1903,59 @@ def _package_default_port(script_name, command, dependencies):
     for needles, port in defaults:
         if any(needle in haystack for needle in needles):
             return port
+    return None
+
+
+PROJECT_LAUNCHERS = ('scripts/start-local.sh', 'scripts/dev.sh', 'scripts/start.sh')
+
+
+def _launcher_ports(text):
+    """仅识别字面量和 ${VAR:-数字}，不求值脚本。优先网页端口。"""
+    ports = {}
+    for name, variable, default, literal in re.findall(
+            r'(?m)^[ \t]*(?:export[ \t]+)?(WEB_PORT|FRONTEND_PORT|API_PORT|BACKEND_PORT|PORT)='
+            r'"?(?:\$\{([A-Z_][A-Z_0-9]*):-(\d{1,5})\}|(\d{1,5}))"?[ \t]*(?:#.*)?$', text):
+        port = int(default or literal)
+        if 1 <= port <= 65535:
+            ports[name] = (variable, port)
+    web = ports.get('WEB_PORT') or ports.get('FRONTEND_PORT') or ports.get('PORT')
+    api = ports.get('API_PORT') or ports.get('BACKEND_PORT')
+    return web, api
+
+
+def _launch_ports(app):
+    """联合脚本还需检查后端端口，避免前端错误连接其他卡片的 API。"""
+    if app.get('kind') == 'task':
+        return set()
+    ports = {app['port']} if app.get('port') else set()
+    tokens = _simple_command_tokens(app.get('command')) or []
+    if (len(tokens) < 2 or tokens[-2] != 'bash'
+            or tokens[-1].removeprefix('./') not in PROJECT_LAUNCHERS):
+        return ports
+    text = _read_project_text(app.get('cwd') or os.path.expanduser('~'), tokens[-1])
+    web, api = _launcher_ports(text or '')
+    if web and api:
+        overrides = dict(t.split('=', 1) for t in tokens[:-2] if '=' in t)
+        for key, default in (web, api):
+            value, error = validate_port(overrides.get(key, default))
+            if value and not error:
+                ports.add(value)
+    return ports
+
+
+def _port_conflict(required, restarting=None):
+    if not required:
+        return None
+    listeners = scan_listeners()
+    owned = set()
+    if restarting:
+        target, error = resolve_app_stop_target(restarting, listeners)
+        if not target:
+            return error
+        owned.update(target['members'])
+    for pid, port in listeners:
+        if port in required and pid not in owned:
+            return '端口 %d 已被 PID %d 占用' % (port, pid)
     return None
 
 
@@ -1989,6 +2053,13 @@ def detect_project(root):
             port = _port_from_command(script)
             if port is None:
                 port = _package_default_port(str(name).lower(), script, deps)
+            if (runner == 'pnpm run' and re.match(r'^next dev(?:\s|$)', script)
+                    and os.path.isfile(os.path.join(root, 'node_modules/.bin/next'))):
+                # pnpm 新版可能在 run 前自动重装。仅使用已有依赖，不授予构建权限。
+                command = 'PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false ' + command
+                if script.strip() == 'next dev':
+                    port = 3000
+                    command += ' -H 127.0.0.1 -p 3000'
             add(command, labels.get(str(name).lower(), "项目脚本：%s" % name),
                 "package.json · scripts.%s" % name, port,
                 10 + index, "由项目自己的脚本定义")
@@ -2096,6 +2167,38 @@ def detect_project(root):
                 "现有启动脚本", script_name, None, 70,
                 "也可以继续使用“选择脚本”手动指定")
             break
+
+    # 前后台联合项目优先使用前台脚本。桌面启动器常会另建会话，无法随卡片停止。
+    for name in PROJECT_LAUNCHERS:
+        text = _read_project_text(root, name)
+        if text is None:
+            continue
+        note_file(name, text)
+        web, api = _launcher_ports(text)
+        params = []
+        if web and api:
+            if 'uv run ' in text and os.path.isfile(os.path.join(root, 'backend/.venv/bin/python')):
+                params.append('UV_NO_SYNC=1')
+            if 'pnpm ' in text:
+                params.append('PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false')
+            params.extend('%s=%d' % pair for pair in (api, web) if pair[0])
+        command = ' '.join(params + ['bash', './' + name])
+        add(command, '前后端联合启动' if web and api else '现有启动脚本', name,
+            web[1] if web else None, 7 if web and api else 71,
+            '网页 :%d · 后端 :%d' % (web[1], api[1]) if web and api else None)
+
+    if not candidates:
+        # 只看有限个根目录文件名，不递归、不执行；后台启动器按一次性任务展示。
+        try:
+            with os.scandir(root) as entries:
+                for entry in itertools.islice(entries, 128):
+                    if (re.fullmatch(r'启动[ _-].+\.command', entry.name)
+                            and entry.is_file(follow_symlinks=False)):
+                        note_file(entry.name)
+                        add('bash ' + shlex.quote('./' + entry.name), '桌面启动脚本',
+                            entry.name, kind='task', detail='可能在后台运行，请使用项目自带的停止脚本')
+        except OSError:
+            pass
 
     # 纯静态站点最后兜底，避免把 Vite/Next 等项目误当成普通文件目录。
     if not candidates and os.path.isfile(os.path.join(root, "index.html")):
@@ -2433,6 +2536,14 @@ def sniff_image(data):
 ICON_LINK_RE = re.compile(
     r"<link[^>]+rel=[\"'][^\"']*icon[^\"']*[\"'][^>]*>", re.I)
 HREF_RE = re.compile(r"href=[\"']([^\"']+)[\"']", re.I)
+OG_IMAGE_RE = re.compile(
+    r"<meta[^>]+property=[\"']og:image[\"'][^>]*>", re.I)
+CONTENT_RE = re.compile(r"content=[\"']([^\"']+)[\"']", re.I)
+# 只把「以 <svg 开头」的内容当矢量图标，避免把 HTML 误送进光栅化器。
+SVG_SOURCE_RE = re.compile(
+    rb"^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--.*?-->\s*)*<svg[\s>]", re.I | re.S)
+MAX_SVG_BYTES = 512 * 1024
+SVG_RASTER_SIZE = 128
 
 
 def is_loopback_service_url(url, port):
@@ -2477,18 +2588,57 @@ def http_get(url, port, timeout=3, limit=262144):
 
 
 def sniff_icon_bytes(data, ctype=""):
-    """→ "png" / "jpg" / "webp" / "ico" / None。拒绝主动 SVG 内容。"""
+    """→ "png" / "jpg" / "webp" / "ico" / "svg" / None。
+
+    SVG 只作为「待光栅化的源」返回，绝不原样下发：浏览器内联或直接打开
+    SVG 会执行其中的脚本，因此调用方必须先用 rasterize_svg_icon 转成位图。
+    """
     if len(data) >= 4 and data[:4] == b"\x00\x00\x01\x00":
         return "ico"
     ext = sniff_image(data)
     if ext:
         return ext
+    if (len(data) <= MAX_SVG_BYTES and SVG_SOURCE_RE.match(data)
+            and b"<script" not in data[:MAX_SVG_BYTES].lower()):
+        return "svg"
     return None
 
 
+def rasterize_svg_icon(data):
+    """SVG 字节 → PNG 字节 | None（用系统 sips 光栅化，不执行脚本）。"""
+    if not data or len(data) > MAX_SVG_BYTES or not SVG_SOURCE_RE.match(data):
+        return None
+    if b"<script" in data.lower():
+        return None
+    sips = shutil.which("sips") or "/usr/bin/sips"
+    if not os.path.exists(sips):
+        return None
+    with tempfile.TemporaryDirectory(prefix="console-svg-") as tmp:
+        source = os.path.join(tmp, "icon.svg")
+        target = os.path.join(tmp, "icon.png")
+        try:
+            with open(source, "wb") as f:
+                f.write(data)
+            result = subprocess.run(
+                [sips, "-s", "format", "png", "-Z", str(SVG_RASTER_SIZE),
+                 source, "--out", target],
+                capture_output=True, timeout=SUBPROCESS_TIMEOUT)
+            if result.returncode != 0:
+                return None
+            with open(target, "rb") as f:
+                png = f.read(MAX_ICON_BYTES)
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return png if sniff_image(png) == "png" else None
+
+
 def fetch_favicon(port, host="127.0.0.1"):
-    """抓本地站点图标 → (bytes, ext) | (None, None)。
-    先解析首页 <link rel=...icon...>（含 apple-touch-icon），兜底 /favicon.ico。"""
+    """抓本地站点图标 → (bytes, ext) | (None, None)，ext 恒为位图格式。
+
+    依次解析首页 <link rel=...icon...>（含 apple-touch-icon）、og:image，
+    兜底 /favicon.ico 与常见图标路径；SVG 结果会光栅化成 PNG 再返回，
+    保证落盘内容永远是可以安全下发的位图。
+    """
     if host not in ("127.0.0.1", "localhost"):
         host = "127.0.0.1"
     base = "http://%s:%d" % (host, port)
@@ -2496,20 +2646,109 @@ def fetch_favicon(port, host="127.0.0.1"):
     html, _ = http_get(base + "/", port)
     if html:
         text = html.decode("utf-8", errors="replace")
-        for m in ICON_LINK_RE.finditer(text):
-            hm = HREF_RE.search(m.group(0))
-            if hm:
-                url = urllib.parse.urljoin(base + "/", hm.group(1))
-                if is_loopback_service_url(url, port):
-                    candidates.append(url)
-    candidates.append(base + "/favicon.ico")
-    for url in candidates[:4]:
+        for pattern, value_re in ((ICON_LINK_RE, HREF_RE),
+                                  (OG_IMAGE_RE, CONTENT_RE)):
+            for m in pattern.finditer(text):
+                vm = value_re.search(m.group(0))
+                if vm:
+                    url = urllib.parse.urljoin(base + "/", vm.group(1))
+                    if is_loopback_service_url(url, port):
+                        candidates.append(url)
+    for fallback in ("/favicon.ico", "/favicon.svg", "/favicon.png",
+                     "/apple-touch-icon.png"):
+        candidates.append(base + fallback)
+    seen = set()
+    for url in candidates[:8]:
+        if url in seen:
+            continue
+        seen.add(url)
         data, ctype = http_get(url, port, limit=1024 * 1024)
-        if data:
-            ext = sniff_icon_bytes(data, ctype)
-            if ext:
-                return data, ext
+        if not data:
+            continue
+        ext = sniff_icon_bytes(data, ctype)
+        if ext == "svg":
+            png = rasterize_svg_icon(data)
+            if png:
+                return png, "png"
+            continue
+        if ext:
+            return data, ext
     return None, None
+
+
+# ---------------------------------------------------------------- 服务行图标缓存
+# 服务监控里的每个监听端口都可能是一个网站。图标按端口缓存到 icons/ 目录，
+# 这样未加入启动台的进程（系统后台、外部服务）也能显示 logo。
+SERVICE_ICON_MISS_TTL = 600      # 抓取失败后 10 分钟内不再重复抓
+SERVICE_ICON_LOCK = threading.Lock()
+_service_icon_memo = {}          # port -> {"pid": int|None, "ok": bool, "at": float}
+
+
+def service_icon_url(port):
+    """已缓存的端口图标 URL，未缓存返回 None。只读文件系统，不发网络请求。"""
+    if not isinstance(port, int) or port <= 0:
+        return None
+    return service_icon_index().get(port)
+
+
+def service_icon_index():
+    """一次目录扫描 → {port: "/icons/svc-<port>.<ext>"}，供状态快照批量复用。"""
+    index = {}
+    try:
+        entries = os.scandir(ICONS_DIR)
+    except OSError:
+        return index
+    with entries:
+        for entry in entries:
+            name = entry.name
+            if not name.startswith("svc-"):
+                continue
+            stem, ext = os.path.splitext(name)
+            if ext.lower() not in ICON_EXTS:
+                continue
+            try:
+                port = int(stem[4:])
+            except ValueError:
+                continue
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    index[port] = "/icons/" + name
+            except OSError:
+                continue
+    return index
+
+
+def cache_service_icon(port, host, pid=None):
+    """按端口抓取并缓存站点图标 → (url, error)。同一端口串行抓取。"""
+    with SERVICE_ICON_LOCK:
+        memo = _service_icon_memo.get(port)
+        cached = service_icon_url(port)
+        if memo and memo.get("pid") == pid:
+            if cached:
+                return cached, None
+            if (not memo.get("ok")
+                    and time.monotonic() - memo.get("at", 0) < SERVICE_ICON_MISS_TTL):
+                return None, "未找到站点图标"
+        data, ext = fetch_favicon(port, host)
+        if not data:
+            _service_icon_memo[port] = {
+                "pid": pid, "ok": False, "at": time.monotonic()}
+            return None, "未找到站点图标"
+        fname = "svc-%d.%s" % (port, ext)
+        try:
+            _ensure_private_dir(ICONS_DIR)
+            write_private_bytes(os.path.join(ICONS_DIR, fname), data)
+        except OSError as e:
+            return None, "图标保存失败: %s" % e
+        for old in glob.glob(os.path.join(ICONS_DIR, "svc-%d.*" % port)):
+            if os.path.basename(old) != fname:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        _service_icon_memo[port] = {
+            "pid": pid, "ok": True, "at": time.monotonic()}
+        return "/icons/" + fname, None
 
 
 def find_app(cfg, app_id):
@@ -2595,10 +2834,14 @@ def diagnose_app(cfg, app):
             "日志报地址已占用%s。" % ("（:%s）" % port if port else ""),
             "点卡片上的端口数字看是谁占用的，停掉它或给本应用换个端口。")
 
-    if "eacces" in log_lower or "permission denied" in log_lower:
-        add("perm", "权限不足",
-            "日志报权限不足（EACCES / permission denied）。",
-            "检查文件/目录权限；脚本需要可执行权限：chmod +x <脚本>。不要简单用 sudo 运行。")
+    if ("eacces" in log_lower or "permission denied" in log_lower
+            or "operation not permitted" in log_lower or "eperm" in log_lower):
+        add("perm", "文件系统写入被拒绝",
+            "日志报权限不足（EACCES / EPERM / Operation not permitted），"
+            "进程无法写入项目目录或创建软链接。总控台运行在受限会话中时，"
+            "只能写入自身项目目录，不能写入同级项目。",
+            "请在系统 Terminal 中运行 ./local-ops-start.command，"
+            "用完整权限会话重新打开总控台后重试；不要把项目移进本目录或改用 sudo。")
 
     m = re.search(r"modulenotfounderror: no module named '([^']+)'", log_lower)
     if m:
@@ -2706,8 +2949,15 @@ def validate_app_fields(data, partial):
         fields["kind"] = data["kind"]
     elif not partial:
         fields["kind"] = "service"
+    if "openOnStart" in data:
+        if not isinstance(data["openOnStart"], bool):
+            return None, "openOnStart 必须是布尔值"
+        fields["openOnStart"] = data["openOnStart"]
+    elif not partial:
+        fields["openOnStart"] = False
     if fields.get("kind") == "task":
         fields["port"] = None  # 批处理任务无端口语义
+        fields["openOnStart"] = False
     return fields, None
 
 
@@ -3108,6 +3358,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/services/flag":
                 self.handle_flag()
                 return
+            if path == "/api/services/icon":
+                self.handle_service_icon()
+                return
             if path == "/api/watch":
                 self.handle_watch()
                 return
@@ -3300,6 +3553,34 @@ class Handler(BaseHTTPRequestHandler):
         self.server.cfg.update(op)
         self.send_json({"ok": True})
 
+    def handle_service_icon(self):
+        """按端口抓取并缓存站点 logo（服务监控用，不写入启动台配置）。"""
+        data, err = self.read_json_body()
+        if err:
+            self.send_err(400, err)
+            return
+        port, err = validate_port(data.get("port"))
+        if err:
+            self.send_err(400, err)
+            return
+        if not port:
+            self.send_err(400, "缺少字段 port")
+            return
+        listeners = scan_listeners()
+        pids = {pid for pid, listening_port in listeners
+                if listening_port == port}
+        if not pids:
+            self.send_err(404, "该端口当前没有监听服务")
+            return
+        host = listener_open_host(listeners, port, pids)
+        pid = min(pids)
+        url, error = cache_service_icon(port, host, pid)
+        if not url:
+            self.send_json({"ok": False, "error": error or "未找到站点图标"})
+            return
+        invalidate_state_cache()
+        self.send_json({"ok": True, "favicon": url})
+
     def handle_watch(self):
         data, err = self.read_json_body()
         if err:
@@ -3350,6 +3631,7 @@ class Handler(BaseHTTPRequestHandler):
                "command": fields["command"], "cwd": fields["cwd"],
                "port": fields["port"], "emoji": fields["emoji"],
                "glyph": fields["glyph"], "kind": fields["kind"],
+               "openOnStart": fields["openOnStart"],
                "icon": None, "favicon": None, "lastPid": None,
                "lastPgid": None, "runToken": None,
                "attached": False, "lastExit": None,
@@ -3486,10 +3768,9 @@ class Handler(BaseHTTPRequestHandler):
             }, 422)
             return
         port = app.get("port")
-        occupied = [(pid, p) for pid, p in scan_listeners() if p == port] if port else []
-        if occupied:
-            self.send_json({"ok": False, "error": "端口 %d 已被 PID %d 占用" %
-                            (port, occupied[0][0])}, 409)
+        conflict = _port_conflict(_launch_ports(app))
+        if conflict:
+            self.send_json({"ok": False, "error": conflict}, 409)
             return
         ok, err, proc, pgid, token = start_app(app)
         if not ok:
@@ -3513,6 +3794,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": False,
                             "error": startup_failure_message(app_id, code)}, 422)
             return
+        if app.get("openOnStart") and port:
+            open_app_browser_later(self.server.cfg, app_id, proc, token, port)
         self.send_json({"ok": True, "pid": proc.pid})
 
     @serialized_app_operation
@@ -3570,16 +3853,20 @@ class Handler(BaseHTTPRequestHandler):
             }, 422)
             return
 
+        required = _launch_ports(app)
+        conflict = _port_conflict(required, restarting=app)
+        if conflict:
+            self.send_err(409, conflict + '，旧服务仍在运行')
+            return
         stopped, error = stop_app_and_clear(self.server.cfg, app)
         if not stopped:
             self.send_err(409, error or "旧进程停止失败，已取消重启")
             return
 
         port = app.get("port")
-        occupied = [(pid, p) for pid, p in scan_listeners() if p == port] if port else []
-        if occupied:
-            self.send_err(409, "端口 %d 已被 PID %d 占用，旧应用已停止" %
-                          (port, occupied[0][0]))
+        conflict = _port_conflict(required)
+        if conflict:
+            self.send_err(409, conflict + '，旧应用已停止')
             return
 
         latest = self.server.cfg.snapshot()
@@ -3596,6 +3883,9 @@ class Handler(BaseHTTPRequestHandler):
             stop_pid_tree(pgid)
             self.send_err(409, "应用已被删除，已取消重启")
             return
+        if current.get("openOnStart") and port:
+            open_app_browser_later(
+                self.server.cfg, app_id, proc, new_token, port)
         self.send_json({"ok": True, "pid": proc.pid})
 
     @serialized_app_operation
@@ -3815,6 +4105,65 @@ def open_browser_later(port, delay=0.8):
         except Exception:
             pass
     threading.Thread(target=_open, daemon=True).start()
+
+
+def open_service_url(url):
+    """macOS 通过 Launch Services 打开，不依赖 AppleScript 自动化权限。"""
+    if sys.platform == 'darwin':
+        try:
+            result = subprocess.run(['/usr/bin/open', url], timeout=5, capture_output=True)
+            if result.returncode == 0:
+                return
+            LOG.warning('系统打开 %s 失败（exit %d）', url, result.returncode)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            LOG.warning('系统打开 %s 失败：%s', url, exc)
+    if not webbrowser.open(url):
+        LOG.warning('无法打开默认浏览器，请手动访问 %s', url)
+
+
+def open_app_browser_later(cfg, app_id, proc, token, port, host="127.0.0.1",
+                           delay=0):
+    """启动后等待端口监听，再打开浏览器；进程不再受控则放弃。
+
+    开发服务器可能较慢，轮询至多 30 秒；服务在此期间被停止、重启或删除则
+    放弃，避免为陈旧/异常进程打开标签页。浏览器总是在服务真正监听后打开。
+    """
+    def _open():
+        if delay:
+            time.sleep(delay)
+        deadline = time.monotonic() + 30
+        required = None
+        while True:
+            try:
+                current = find_app(cfg.snapshot(), app_id)
+                if (not current or current.get("runToken") != token
+                        or current.get("lastPgid") != proc.pid
+                        or proc.poll() is not None):
+                    return
+                if required is None:
+                    required = _launch_ports(current) | {port}
+                listeners = scan_listeners()
+                members = set(pgid_members_map().get(proc.pid, []))
+                owned = {p for pid, p in listeners if pid in members}
+                if required <= owned:
+                    resolved = listener_open_host(listeners, port, members)
+                    target = (host if resolved == "127.0.0.1"
+                              else resolved or "localhost")
+                    latest = find_app(cfg.snapshot(), app_id)
+                    if (latest and latest.get('runToken') == token
+                            and latest.get('openOnStart', True) and proc.poll() is None):
+                        open_service_url("http://%s:%d/" % (target, port))
+                    return
+            except Exception:
+                LOG.exception('应用 %s 启动后打开网页失败', app_id)
+                return
+            if time.monotonic() >= deadline:
+                LOG.warning('应用 %s 在 30 秒内未监听端口 %s，未打开浏览器', app_id, sorted(required - owned))
+                return
+            time.sleep(0.25)
+    thread = threading.Thread(target=_open, daemon=True)
+    thread.start()
+    return thread
 
 
 def find_console_instances():
